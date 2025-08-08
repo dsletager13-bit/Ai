@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Tap Dodge — Mobile Dodger</title>
+<style>
+  html,body{height:100%;margin:0;background:#081229;color:#e6f0ff;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial}
+  #gameWrap{display:flex;flex-direction:column;height:100vh;align-items:center;justify-content:center;padding:10px;box-sizing:border-box}
+  canvas{background:linear-gradient(180deg,#071026,#0b2340);border-radius:12px;touch-action:none;max-width:100%;height:auto}
+  #ui{width:100%;max-width:520px;margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .btn{flex:1;padding:10px;border-radius:10px;background:#12345a;color:#eaf6ff;border:none;font-size:18px}
+  .btn:active{transform:translateY(1px)}
+  #scoreBox{min-width:110px;text-align:center}
+  #title{font-weight:700;margin-bottom:8px;text-align:center}
+  #overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none}
+  #msg{background:rgba(2,10,20,0.9);padding:14px;border-radius:12px;color:#dff;max-width:92%;text-align:center}
+  #controlsRow{display:flex;gap:8px;align-items:center;width:100%}
+  .small{font-size:14px;color:#bcd}
+  footer{margin-top:8px;font-size:12px;color:#8fb;opacity:0.85}
+</style>
+</head>
+<body>
+<div id="gameWrap">
+  <div id="title">
+    <div style="font-size:20px">Tap Dodge</div>
+    <div class="small">Tap left/right or swipe — dodge asteroids</div>
+  </div>
+
+  <canvas id="c" width="720" height="1280"></canvas>
+
+  <div id="ui">
+    <div id="scoreBox">
+      <div>Score: <span id="score">0</span></div>
+      <div class="small">Best: <span id="best">0</span></div>
+    </div>
+
+    <div style="display:flex;gap:8px;flex:1">
+      <button id="left" class="btn">◀︎</button>
+      <button id="right" class="btn">▶︎</button>
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:6px">
+      <button id="pauseBtn" class="btn" style="padding:8px;font-size:16px">Pause</button>
+      <button id="restartBtn" class="btn" style="padding:8px;font-size:16px">Restart</button>
+    </div>
+  </div>
+
+  <footer>Made for mobile — tilt-safe. Run in browser full screen for best experience.</footer>
+</div>
+
+<div id="overlay"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', {alpha:true});
+  let W = canvas.width, H = canvas.height;
+
+  // scale canvas to device pixel ratio for crispness
+  function fixDpr(){
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rectW = Math.min(window.innerWidth - 20, 520);
+    const scale = rectW / 720;
+    canvas.style.width = Math.round(720 * scale) + 'px';
+    canvas.style.height = Math.round(1280 * scale) + 'px';
+    canvas.width = Math.round(720 * dpr);
+    canvas.height = Math.round(1280 * dpr);
+    W = canvas.width; H = canvas.height;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  fixDpr();
+  window.addEventListener('resize', fixDpr);
+
+  // UI elements
+  const scoreSpan = document.getElementById('score');
+  const bestSpan = document.getElementById('best');
+  const leftBtn = document.getElementById('left');
+  const rightBtn = document.getElementById('right');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const restartBtn = document.getElementById('restartBtn');
+  const overlay = document.getElementById('overlay');
+
+  // Game state
+  let player, asteroids, lastSpawn=0, spawnInterval=900, score=0, best=0, running=true, lastTime=0, speedMult=1;
+  const playerWidth = 64;
+  const lanePadding = 30;
+
+  // Save/load best
+  try { best = parseInt(localStorage.getItem('tapdodge_best')||'0',10) || 0; } catch(e){best=0;}
+  bestSpan.textContent = best;
+
+  function resetGame(){
+    player = { x: 360, y: 1160, w: 72, h: 28, vx:0, speed:420, color:'#7fe0ff' };
+    asteroids = [];
+    lastSpawn = performance.now();
+    spawnInterval = 900;
+    score = 0;
+    speedMult = 1;
+    running = true;
+    overlay.innerHTML = '';
+    scoreSpan.textContent = score;
+  }
+
+  resetGame();
+
+  // Controls: on-screen buttons and swipe
+  leftBtn.addEventListener('touchstart', e=>{ e.preventDefault(); player.vx = -1; });
+  rightBtn.addEventListener('touchstart', e=>{ e.preventDefault(); player.vx = 1; });
+  leftBtn.addEventListener('touchend', e=>{ e.preventDefault(); player.vx = 0; });
+  rightBtn.addEventListener('touchend', e=>{ e.preventDefault(); player.vx = 0; });
+
+  // Also allow tapping left/right half of canvas
+  canvas.addEventListener('touchstart', e=>{
+    const t = e.touches[0];
+    const rect = canvas.getBoundingClientRect();
+    const x = (t.clientX - rect.left) / (rect.width) * 720;
+    if (x < 360) player.vx = -1; else player.vx = 1;
+  });
+  canvas.addEventListener('touchend', e=>{
+    // stop movement when no touches remain
+    if (e.touches && e.touches.length===0) player.vx = 0;
+  });
+
+  // swipe detection
+  let swipeStart = null;
+  canvas.addEventListener('touchstart', e=>{
+    if (e.touches[0]) swipeStart = {x: e.touches[0].clientX, y: e.touches[0].clientY, t: performance.now()};
+  });
+  canvas.addEventListener('touchend', e=>{
+    if (!swipeStart) return;
+    const end = e.changedTouches[0];
+    const dx = end.clientX - swipeStart.x;
+    const dy = end.clientY - swipeStart.y;
+    const dt = performance.now() - swipeStart.t;
+    if (dt < 400 && Math.abs(dx) > 30 && Math.abs(dx) > Math.abs(dy)){
+      if (dx < 0) doDash(-1); else doDash(1);
+    }
+    swipeStart = null;
+  });
+
+  function doDash(dir){
+    // quick dash left or right
+    const dash = 120;
+    player.x += dir * dash;
+    clampPlayer();
+  }
+
+  // Pause / Restart
+  pauseBtn.addEventListener('click', ()=>{
+    running = !running;
+    pauseBtn.textContent = running ? 'Pause' : 'Resume';
+    if (running) { lastTime = performance.now(); requestAnimationFrame(loop); }
+    else showOverlay('Paused');
+  });
+  restartBtn.addEventListener('click', ()=>{ resetGame(); if (!running){running=true; pauseBtn.textContent='Pause'; lastTime=performance.now(); requestAnimationFrame(loop);} });
+
+  function showOverlay(text){
+    overlay.innerHTML = `<div id="msg"><div style="font-size:22px;font-weight:700">${text}</div><div style="margin-top:8px" class="small">Tap Restart to play again.</div></div>`;
+  }
+
+  // Spawn asteroids
+  function spawnAsteroid(){
+    const size = 28 + Math.random()*60;
+    const x = 20 + Math.random()*(720-40); // within screen width
+    const baseSpeed = 160 + Math.random()*120;
+    asteroids.push({x, y:-size, r:size/2, vy: baseSpeed * (0.9 + Math.random()*0.8) * speedMult, rot: Math.random()*Math.PI, rotSpeed: (Math.random()-0.5)*2});
+  }
+
+  // Collision check
+  function checkCollision(a, p){
+    // circle vs rect
+    const cx = Math.max(p.x - p.w/2, Math.min(a.x, p.x + p.w/2));
+    const cy = Math.max(p.y - p.h/2, Math.min(a.y, p.y + p.h/2));
+    const dx = a.x - cx, dy = a.y - cy;
+    return (dx*dx + dy*dy) <= (a.r * a.r);
+  }
+
+  function clampPlayer(){
+    const halfW = player.w/2;
+    if (player.x - halfW < 10) player.x = 10 + halfW;
+    if (player.x + halfW > 710) player.x = 710 - halfW;
+  }
+
+  // Game loop
+  function loop(ts){
+    if (!lastTime) lastTime = ts;
+    const dtms = ts - lastTime;
+    lastTime = ts;
+    if (!running) return;
+
+    // update difficulty
